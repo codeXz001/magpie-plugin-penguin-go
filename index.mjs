@@ -19,8 +19,10 @@ import {
 } from "./lib/api.mjs"
 import { openPenguinBrowserLogin } from "./lib/browser.mjs"
 import { mmspResponseToOpenAI, toMmspRequest } from "./lib/mmsp.mjs"
+import { DEFAULT_INVITE_CODE, loginWithMailpool, parseInviteCode, silentOAuthRefresh } from "./lib/qying-auth.mjs"
 
 const PROVIDER = "penguin-go"
+const DEFAULT_SESSION_TTL_MS = 7 * 86400_000
 
 function keyOf(auth) {
   return String(auth?.key ?? auth?.access ?? "").trim()
@@ -28,6 +30,22 @@ function keyOf(auth) {
 
 function cookieOf(auth) {
   return String(auth?.panelCookie ?? auth?.metadata?.panelCookie ?? "").trim()
+}
+
+function authCookieOf(auth) {
+  return String(auth?.metadata?.authCookie ?? "").trim()
+}
+
+function registeredEmailOf(auth) {
+  return String(auth?.metadata?.registeredEmail ?? (String(auth?.email || "").includes("@") ? auth.email : "")).trim()
+}
+
+function mailSourceOf(auth) {
+  return String(auth?.metadata?.mailSource ?? "").trim()
+}
+
+function buildRefreshToken({ email = "", mailSource = "", hasAuthCookie = false } = {}) {
+  return JSON.stringify({ email, mailSource, hasAuthCookie })
 }
 
 function safeBase(raw, fallback) {
@@ -38,11 +56,15 @@ function safeBase(raw, fallback) {
   }
 }
 
-export const PenguinGoPlugin = async (_input = {}, options = {}) => {
+export const PenguinGoPlugin = async (input = {}, options = {}) => {
   const origin = safeBase(options.origin, ORIGIN)
   const mmspBase = safeBase(options.mmspBase, `${origin}/api/v1`)
   const client = createClient({ origin, mmspBase })
   const claims = new Map()
+  const renewals = new Map()
+  const save = (body) => input?.client?.auth?.set?.({ path: { id: PROVIDER }, body })
+  const runMailpoolLogin = options.loginWithMailpoolImpl ?? loginWithMailpool
+  const runSilentRefresh = options.silentOAuthRefreshImpl ?? silentOAuthRefresh
 
   let iconDataUri
   try {
@@ -52,15 +74,135 @@ export const PenguinGoPlugin = async (_input = {}, options = {}) => {
     iconDataUri = undefined
   }
 
-  async function signInWithCookie(cookie, explicitApiKey = "", signal) {
+  async function renewSession(auth, signal) {
+    const lockKey = String(auth?.uid || auth?.accountId || keyOf(auth) || "default")
+    if (renewals.has(lockKey)) return renewals.get(lockKey)
+
+    const work = (async () => {
+      const cookie = cookieOf(auth)
+      const authCookie = authCookieOf(auth)
+      const registeredEmail = registeredEmailOf(auth)
+      const mailSource = mailSourceOf(auth)
+      let nextCookie = ""
+      let nextAuthCookie = authCookie
+      let nextExpires = 0
+
+      if (authCookie) {
+        const sso = await runSilentRefresh({ origin, cookie, authCookie, signal }).catch(() => null)
+        if (sso?.cookie) {
+          nextCookie = sso.cookie
+          nextAuthCookie = sso.authCookie || authCookie
+          nextExpires = sso.expiresAt || (Date.now() + DEFAULT_SESSION_TTL_MS)
+        }
+      }
+
+      if (!nextCookie && registeredEmail) {
+        const relogin = await runMailpoolLogin({
+          origin,
+          inviteCode: options.inviteCode ?? DEFAULT_INVITE_CODE,
+          existingEmail: registeredEmail,
+          existingMailSource: mailSource,
+          preferredSources: options.mailSources ?? ["mail.tm", "shiroteam"],
+          signal,
+        })
+        nextCookie = relogin.cookie
+        nextAuthCookie = relogin.authCookie || nextAuthCookie
+        nextExpires = relogin.expiresAt || (Date.now() + DEFAULT_SESSION_TTL_MS)
+      }
+
+      if (!nextCookie) {
+        if (!cookie) throw new PenguinError("缺少 Penguin Go 网页会话，请重新登录", 401)
+        await client.session(cookie, signal)
+        nextCookie = cookie
+        nextExpires = Date.now() + DEFAULT_SESSION_TTL_MS
+      }
+
+      let nextKey = keyOf(auth)
+      try {
+        if (!nextKey) throw new PenguinError("missing", 401)
+        await client.models(nextKey, signal)
+      } catch (err) {
+        if (err instanceof PenguinError && err.status === 401) {
+          nextKey = await client.ensureApiKey(nextCookie, { signal })
+          await client.models(nextKey, signal)
+        } else {
+          throw err
+        }
+      }
+
+      return {
+        access: nextKey,
+        key: nextKey,
+        refresh: buildRefreshToken({
+          email: registeredEmail,
+          mailSource,
+          hasAuthCookie: Boolean(nextAuthCookie),
+        }),
+        expires: nextExpires,
+        metadata: {
+          ...(auth?.metadata ?? {}),
+          panelCookie: nextCookie,
+          ...(nextAuthCookie ? { authCookie: nextAuthCookie } : {}),
+          lastRefreshedAt: Date.now(),
+        },
+      }
+    })()
+
+    renewals.set(lockKey, work)
+    try {
+      return await work
+    } finally {
+      if (renewals.get(lockKey) === work) renewals.delete(lockKey)
+    }
+  }
+
+  async function withCookieRecovery(auth, run, signal) {
+    const cookie = cookieOf(auth)
+    try {
+      return await run(cookie, auth)
+    } catch (error) {
+      if (!(error instanceof PenguinError && error.status === 401)) throw error
+      const hasRecovery = Boolean(authCookieOf(auth) || registeredEmailOf(auth))
+      if (!hasRecovery) throw error
+      const renewed = await renewSession(auth, signal)
+      await save({ ...auth, ...renewed }).catch(() => {})
+      return run(renewed.metadata.panelCookie, { ...auth, ...renewed })
+    }
+  }
+
+  async function signInWithCookie(
+    cookie,
+    explicitApiKey = "",
+    signal,
+    { claimCampaign = true, authCookie = "", expiresAt = 0, existingEmail = "", mailSource = "", extraMetadata = {} } = {},
+  ) {
+    let campaignRewardStatus = "skipped"
+    if (claimCampaign) {
+      try {
+        const res = await client.confirmCampaignReward(cookie, { signal })
+        campaignRewardStatus = res.status
+      } catch (err) {
+        campaignRewardStatus = `failed:${err?.message || err}`
+      }
+    }
     const sess = await client.session(cookie, signal)
     const user = sess.user
     const apiKey = await client.ensureApiKey(cookie, { explicitKey: explicitApiKey, signal })
     await client.models(apiKey, signal)
     const label = user.email || user.username || `user-${user.id}`
+    const resolvedExpires = Number.isFinite(expiresAt) && expiresAt > 0
+      ? expiresAt
+      : Date.now() + DEFAULT_SESSION_TTL_MS
     return {
       type: "success",
+      access: apiKey,
       key: apiKey,
+      refresh: buildRefreshToken({
+        email: existingEmail,
+        mailSource,
+        hasAuthCookie: Boolean(authCookie),
+      }),
+      expires: resolvedExpires,
       uid: String(user.id),
       accountId: label,
       ...(user.email ? { email: user.email } : {}),
@@ -70,6 +212,11 @@ export const PenguinGoPlugin = async (_input = {}, options = {}) => {
         email: label,
         username: user.username || "",
         panelCookie: cookie,
+        ...(authCookie ? { authCookie } : {}),
+        ...(existingEmail ? { registeredEmail: existingEmail } : {}),
+        ...(mailSource ? { mailSource } : {}),
+        campaignRewardStatus,
+        ...extraMetadata,
       },
     }
   }
@@ -183,11 +330,11 @@ export const PenguinGoPlugin = async (_input = {}, options = {}) => {
     }
 
     try {
-      const [sess, bal, sh] = await Promise.all([
-        client.session(cookie, signal),
-        client.balance(cookie, signal),
-        client.shell(cookie, signal).catch(() => null),
-      ])
+      const [sess, bal, sh] = await withCookieRecovery(auth, (c) => Promise.all([
+        client.session(c, signal),
+        client.balance(c, signal),
+        client.shell(c, signal).catch(() => null),
+      ]), signal)
       const currency = sess.currency ?? sh?.currency ?? { displayCurrency: "CNY", cnyPerUsd: 7 }
       const unitCode = currency?.displayCurrency === "USD" ? "USD" : "CNY"
       const general = unitsToAmount(bal?.accountUnits ?? sess.user?.balance ?? 0, currency)
@@ -257,9 +404,12 @@ export const PenguinGoPlugin = async (_input = {}, options = {}) => {
 
     const run = (async () => {
       try {
-        const sess = await client.session(cookie, signal)
+        const [sess, res] = await withCookieRecovery(auth, async (c) => {
+          const s = await client.session(c, signal)
+          const r = await client.dailyCheckin(c, signal)
+          return [s, r]
+        }, signal)
         const currency = sess.currency ?? { displayCurrency: "CNY", cnyPerUsd: 7 }
-        const res = await client.dailyCheckin(cookie, signal)
         const until = nextBeijingDay()
         if (res?.alreadyClaimed) {
           return { outcome: "done", until, message: "今日已经签到，明日再来" }
@@ -313,7 +463,8 @@ export const PenguinGoPlugin = async (_input = {}, options = {}) => {
           type: "oauth",
           label: "Penguin Go 浏览器登录（推荐，支持余额与每日签到）",
           async authorize(_values, { signal } = {}) {
-            const browser = await openPenguinBrowserLogin(origin, { signal })
+            const invite = parseInviteCode(options.inviteCode ?? DEFAULT_INVITE_CODE)
+            const browser = await openPenguinBrowserLogin(origin, { signal, inviteCode: invite })
             return {
               url: "",
               method: "auto",
@@ -322,7 +473,10 @@ export const PenguinGoPlugin = async (_input = {}, options = {}) => {
               async callback(_code, { signal: callbackSignal } = {}) {
                 try {
                   const result = await browser.waitForSession(300000, callbackSignal ?? signal)
-                  return await signInWithCookie(result.cookie, "", callbackSignal ?? signal)
+                  return await signInWithCookie(result.cookie, "", callbackSignal ?? signal, {
+                    authCookie: result.authCookie,
+                    expiresAt: result.expiresAt,
+                  })
                 } catch (error) {
                   return { type: "failed", error: error?.message || "浏览器登录失败" }
                 } finally {
@@ -388,7 +542,50 @@ export const PenguinGoPlugin = async (_input = {}, options = {}) => {
             }
           },
         },
+        {
+          type: "oauth",
+          localOnly: true,
+          browserMode: "none",
+          label: "Penguin Go 邮箱池一键建号登录（自动领 5 元额度）",
+          async authorize(_values, { signal } = {}) {
+            return {
+              url: "",
+              method: "auto",
+              opened: true,
+              instructions: "正在通过本机邮箱池自动创建账号、收取验证码并领取 5 元通用余额，请稍候…",
+              async callback(_code, { signal: callbackSignal } = {}) {
+                const activeSignal = callbackSignal ?? signal
+                try {
+                  const result = await runMailpoolLogin({
+                    origin,
+                    inviteCode: options.inviteCode ?? DEFAULT_INVITE_CODE,
+                    preferredSources: options.mailSources ?? ["mail.tm", "shiroteam"],
+                    signal: activeSignal,
+                  })
+                  return await signInWithCookie(result.cookie, "", activeSignal, {
+                    claimCampaign: true,
+                    authCookie: result.authCookie,
+                    expiresAt: result.expiresAt,
+                    existingEmail: result.email,
+                    mailSource: result.mailSource,
+                    extraMetadata: {
+                      registeredEmail: result.email,
+                      mailSource: result.mailSource,
+                      ...(result.inviteCode ? { inviteCode: result.inviteCode } : {}),
+                    },
+                  })
+                } catch (error) {
+                  return { type: "failed", error: error?.message || "邮箱池一键建号登录失败" }
+                }
+              },
+            }
+          },
+        },
       ],
+      refreshLead: 6 * 3600_000,
+      async refresh(auth, _providerId, { signal } = {}) {
+        return renewSession(auth, signal)
+      },
       loader,
       usage,
       checkin,

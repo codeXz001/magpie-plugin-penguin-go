@@ -142,7 +142,7 @@ test("余额换算、Cookie 解析与插件钩子契约", async () => {
 
   const plugin = await PenguinGoPlugin()
   assert.equal(plugin.auth.provider, "penguin-go")
-  assert.equal(plugin.auth.methods.length, 3)
+  assert.equal(plugin.auth.methods.length, 4)
   assert.equal(typeof plugin.auth.loader, "function")
   assert.equal(typeof plugin.auth.usage, "function")
   assert.equal(typeof plugin.auth.checkin, "function")
