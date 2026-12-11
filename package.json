@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-penguin-go",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Penguin Go (go.penguin.ooo) Magpie / Agent2API script plugin: MMSP-to-OpenAI translation, browser/Cookie/API Key sign-in, balance, daily check-in, and auto API key provisioning.",
   "type": "module",
   "main": "./index.mjs",

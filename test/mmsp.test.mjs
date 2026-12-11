@@ -86,6 +86,13 @@ test("MmspTranslator 对 delta + done 去重并保留 fidelity 缓存供下一�
   assert.equal(translator.toolCalls.length, 1)
   assert.equal(translator.toolCalls[0].args, "{\"x\":1}")
 
+  const tailChunk = chunks.at(-1)
+  assert.equal(tailChunk.usage.prompt_tokens, 14)
+  assert.equal(tailChunk.usage.completion_tokens, 7)
+  assert.equal(tailChunk.usage.total_tokens, 21)
+  assert.equal(tailChunk.usage.prompt_tokens_details.cached_tokens, 4)
+  assert.equal(tailChunk.usage.completion_tokens_details.reasoning_tokens, 2)
+
   // 验证下一轮回放自动带上缓存的 fidelity
   const replay = toMmspRequest({
     model: "gemini-3.6-flash",
