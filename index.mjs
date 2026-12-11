@@ -122,17 +122,26 @@ export const PenguinGoPlugin = async (_input = {}, options = {}) => {
         const mmspPayload = toMmspRequest(body, model)
         const wantsStream = body.stream !== false
 
-        const upstream = await fetch(`${mmspBase}/stream`, {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${apiKey}`,
-            "content-type": "application/json",
-            accept: "text/event-stream",
-          },
-          body: JSON.stringify(mmspPayload),
-          signal: request.signal,
-          redirect: "manual",
-        })
+        let upstream
+        try {
+          upstream = await fetch(`${mmspBase}/stream`, {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${apiKey}`,
+              "content-type": "application/json",
+              accept: "text/event-stream",
+            },
+            body: JSON.stringify(mmspPayload),
+            signal: request.signal,
+            redirect: "manual",
+          })
+        } catch (error) {
+          if (error?.name === "AbortError") throw error
+          return Response.json(
+            { error: { message: `连接 Penguin Go 失败：${error?.message || error}`, type: "upstream_error" } },
+            { status: 502 },
+          )
+        }
 
         if (!upstream.ok) {
           const text = await upstream.text().catch(() => "")

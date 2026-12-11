@@ -145,3 +145,65 @@ test("余额换算、Cookie 解析与插件钩子契约", async () => {
   await plugin.config(cfg)
   assert.equal(cfg.provider["penguin-go"].npm, "@ai-sdk/openai-compatible")
 })
+
+test("并行 tool_calls、webtool 兜底与空截断流拦截", async () => {
+  // 1) 同轮多个 tool_calls（含先 name 后补 id 与连续两个调用）
+  const t = new MmspTranslator("gemini-3.6-flash")
+  t.push({ role: "assistant", event_type: "delta", content_items: [{ type: "tool_call.delta", name: "a", arguments: "{\"x\":1", tool_call_id: "c1" }] })
+  t.push({ role: "assistant", event_type: "delta", content_items: [{ type: "tool_call.delta", name: "", arguments: "}", tool_call_id: "" }] })
+  t.push({ role: "assistant", event_type: "delta", content_items: [{ type: "tool_call.done", name: "a", arguments: "{\"x\":1}", tool_call_id: "c1" }] })
+  t.push({ role: "assistant", event_type: "delta", content_items: [{ type: "tool_call.done", name: "b", arguments: "{\"y\":2}", tool_call_id: "c2" }] })
+  assert.equal(t.toolCalls.length, 2)
+  assert.equal(t.toolCalls[0].args, "{\"x\":1}")
+  assert.equal(t.toolCalls[1].id, "c2")
+
+  // 2) webtool 兜底输出
+  const wt = new MmspTranslator("deepseek-search")
+  wt.push({
+    role: "assistant",
+    event_type: "delta",
+    content_items: [{ type: "webtool.done", webdata: [{ title: "MMSP", url: "https://mmsp.dev", content: "Protocol" }] }],
+  })
+  assert.match(wt.textSent, /\[MMSP\]\(https:\/\/mmsp\.dev\)/)
+
+  // 3) 空流/提前断开（无任何有效输出且无 stop 事件）返回 502 错误
+  const emptyRes = await mmspResponseToOpenAI(new Response("", { status: 200 }), {
+    model: "deepseek-v4-pro",
+    stream: false,
+  })
+  assert.equal(emptyRes.status, 502)
+})
+
+test("createClient 覆盖 usage/checkin/ensureApiKey 完整路径", async () => {
+  const { createClient } = await import("../lib/api.mjs")
+  const calls = []
+  const fakeFetch = async (url, init = {}) => {
+    calls.push({ url: String(url), method: init.method || "GET", headers: init.headers || {} })
+    const u = new URL(url)
+    if (u.pathname === "/api/session") {
+      return Response.json({
+        user: { id: 7, email: "u@example.com", membershipTier: "vip" },
+        csrfToken: "csrf-123",
+        currency: { displayCurrency: "CNY", cnyPerUsd: 7 },
+      })
+    }
+    if (u.pathname === "/api/me/overview") {
+      return Response.json({ apiKeys: [{ id: 10, name: "Default", copyable: true }] })
+    }
+    if (u.pathname === "/api/keys/10/copy") {
+      assert.equal(init.headers["x-csrf-token"], "csrf-123")
+      return Response.json({ key: "ep_mock_key_123456" })
+    }
+    if (u.pathname === "/api/me/daily-checkin") {
+      assert.equal(init.headers["x-csrf-token"], "csrf-123")
+      return Response.json({ alreadyClaimed: false, generalAmount: 1.5, googleCreditAmount: 2 })
+    }
+    return Response.json({ error: "unexpected" }, { status: 404 })
+  }
+  const c = createClient({ fetchImpl: fakeFetch })
+  const key = await c.ensureApiKey("sid=ok")
+  assert.equal(key, "ep_mock_key_123456")
+  const ck = await c.dailyCheckin("sid=ok")
+  assert.equal(ck.generalAmount, 1.5)
+  assert.equal(ck.googleCreditAmount, 2)
+})
