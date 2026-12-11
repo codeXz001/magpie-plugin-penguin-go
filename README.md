@@ -9,7 +9,7 @@ Agent2API / Magpie 的 **Penguin Go**（`https://go.penguin.ooo`）独立脚本�
   1. **浏览器登录（推荐）**：启动独立临时配置目录的 Chrome / Edge 打开 `https://go.penguin.ooo/login`，完成登录/OAuth 后自动捕获网页会话 Cookie 并读取或创建可用的 `ep_` API Key。
   2. **网页 Cookie 登录**：粘贴已登录页面的 Cookie 字符串，支持自动读取/创建 `ep_` API Key，完整解锁余额与签到。
   3. **API Key 登录**：直接粘贴 `ep_...` 密钥接入对话与模型列表。
-  4. **本机邮箱池一键建号登录（自动领 5 元额度）**：对接本机邮箱池（`http://127.0.0.1:8777` / `F:\emailManage\mailpool.py`），自动创建邮箱、收取 6 位验证码完成注册登录并领取 5 元通用余额。
+  4. **临时邮箱一键建号登录（自动领 5 元额度）**：内置零依赖临时邮箱客户端（`mail.tm` / `mail.shiro.team`，不依赖本机 Python 或外部脚本），跨平台自动创建邮箱、收取 6 位验证码完成注册登录（内置邀请码 `MoFsN788c7wE`）并领取 5 元通用余额。
 - **Token 自动续期**：
   - 接入 `auth.refresh` 与 `refreshLead`，支持 `qying.site` `authCookie` 静默 SSO 续期、邮箱池重收验证码重登（自动过滤历史旧信），以及 `usage` / `checkin` 遇到 `401` 时的会话与 `ep_` 密钥自愈。
 - **余额与每日签到**：

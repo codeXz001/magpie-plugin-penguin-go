@@ -13,29 +13,63 @@ test("extractSixDigitCode 与 parseInviteCode 解析正确", () => {
   assert.equal(parseInviteCode("MoFsN788c7wE"), "MoFsN788c7wE")
 })
 
-test("createMailpoolClient 支持 8777 HTTP 与 ECONNREFUSED 降级 CLI", async () => {
-  const cliCalls = []
-  const poolFallback = createMailpoolClient({
-    httpJson: async () => {
-      const err = new Error("connect ECONNREFUSED 127.0.0.1:8777")
-      err.code = "ECONNREFUSED"
-      throw err
-    },
-    cliRunner: async (args) => {
-      cliCalls.push(args)
-      if (args[0] === "create") return "  [mail.tm] abc123@euploading.com\n"
-      if (args[0] === "read") {
-        return "------------------------------------------------------------\nFrom   : no-reply@qying.site\nSubject: 登录验证码\nCode   : 556677\nBody   : 您的验证码是 556677\n"
-      }
-      return ""
-    },
-  })
+test("createMailpoolClient 内置零依赖 mail.tm 与 shiroteam 建号收码（无本地依赖）", async () => {
+  const mailTmFetch = async (url, init = {}) => {
+    const u = new URL(String(url))
+    if (u.origin === "https://api.mail.tm" && u.pathname === "/domains") {
+      return Response.json([{ domain: "euploading.com", isActive: true }])
+    }
+    if (u.origin === "https://api.mail.tm" && u.pathname === "/accounts") {
+      const b = JSON.parse(String(init.body))
+      assert.match(b.address, /@euploading\.com$/)
+      return Response.json({ id: "acc1", address: b.address }, { status: 201 })
+    }
+    if (u.origin === "https://api.mail.tm" && u.pathname === "/token") {
+      return Response.json({ token: "tm_jwt_1" })
+    }
+    if (u.origin === "https://api.mail.tm" && u.pathname === "/messages") {
+      return Response.json({ "hydra:member": [{ id: "m1", from: { address: "no-reply@qying.site" }, subject: "验证码" }] })
+    }
+    if (u.origin === "https://api.mail.tm" && u.pathname === "/messages/m1") {
+      return Response.json({ from: { address: "no-reply@qying.site" }, subject: "登录验证码", text: "您的验证码是 556677" })
+    }
+    return Response.json({ error: "unexpected" }, { status: 404 })
+  }
 
-  const mb = await poolFallback.acquireMailbox({ preferredSources: ["mail.tm"], allowReuse: false })
-  assert.equal(mb.address, "abc123@euploading.com")
-  const code = await poolFallback.waitForCode(mb.address, { timeoutMs: 2000, intervalMs: 10 })
+  const tmPool = createMailpoolClient({ fetchImpl: mailTmFetch })
+  const mb = await tmPool.acquireMailbox({ preferredSources: ["mail.tm"] })
+  assert.match(mb.address, /@euploading\.com$/)
+  assert.ok(mb.handle?.password)
+  const code = await tmPool.waitForCode(mb.address, { source: mb.source, handle: mb.handle, timeoutMs: 2000, intervalMs: 10 })
   assert.equal(code, "556677")
-  assert.equal(cliCalls.length, 2)
+
+  // mail.tm 失败时自动回退到 shiroteam
+  const fallbackFetch = async (url) => {
+    const u = new URL(String(url))
+    if (u.origin === "https://api.mail.tm") {
+      return Response.json({ error: "down" }, { status: 503 })
+    }
+    if (u.origin === "https://mail.shiro.team" && u.pathname === "/api/register") {
+      return Response.json({ code: 200, message: "ok" })
+    }
+    if (u.origin === "https://mail.shiro.team" && u.pathname === "/api/login") {
+      return Response.json({ code: 200, data: { token: "shiro_tok_1" } })
+    }
+    if (u.origin === "https://mail.shiro.team" && u.pathname === "/api/my/loginUserInfo") {
+      return Response.json({ code: 200, data: { account: { accountId: 901 } } })
+    }
+    if (u.origin === "https://mail.shiro.team" && u.pathname === "/api/email/list") {
+      return Response.json({ code: 200, data: { list: [{ fromEmail: "no-reply@qying.site", subject: "验证", text: "验证码 889900" }] } })
+    }
+    return Response.json({ error: "unexpected" }, { status: 404 })
+  }
+
+  const fbPool = createMailpoolClient({ fetchImpl: fallbackFetch })
+  const mb2 = await fbPool.acquireMailbox({ preferredSources: ["mail.tm", "shiroteam"] })
+  assert.equal(mb2.source, "shiroteam")
+  assert.match(mb2.address, /@shiro\.team$/)
+  const code2 = await fbPool.waitForCode(mb2.address, { source: mb2.source, handle: mb2.handle, timeoutMs: 2000, intervalMs: 10 })
+  assert.equal(code2, "889900")
 })
 
 test("CookieJar 正确区分域名并支持 Set-Cookie 过期删除", () => {
@@ -347,21 +381,27 @@ test("silentOAuthRefresh 与 auth.refresh / usage 401 自动续期", async () =>
 
 test("createMailpoolClient waitForCode 支持 ignoreSignatures 过滤历史旧验证码", async () => {
   const { messageSignature } = await import("../lib/mailpool.mjs")
-  const oldMsg = { from: "auth@qying.site", subject: "登录验证码", body: "验证码 111111", code: "111111" }
-  const newMsg = { from: "auth@qying.site", subject: "登录验证码", body: "验证码 222222", code: "222222" }
+  const oldMsg = { id: "m1", from: { address: "auth@qying.site" }, subject: "登录验证码", text: "验证码 111111" }
+  const newMsg = { id: "m2", from: { address: "auth@qying.site" }, subject: "登录验证码", text: "验证码 222222" }
   let pollCount = 0
   const pool = createMailpoolClient({
-    httpJson: async (url) => {
-      if (String(url).includes("/api/messages")) {
+    fetchImpl: async (url) => {
+      const u = new URL(String(url))
+      if (u.pathname === "/token") return Response.json({ token: "t1" })
+      if (u.pathname === "/messages") {
         pollCount += 1
-        return { items: pollCount === 1 ? [oldMsg] : [oldMsg, newMsg] }
+        return Response.json({ "hydra:member": pollCount === 1 ? [oldMsg] : [oldMsg, newMsg] })
       }
-      return {}
+      if (u.pathname === "/messages/m1") return Response.json(oldMsg)
+      if (u.pathname === "/messages/m2") return Response.json(newMsg)
+      return Response.json({}, { status: 404 })
     },
   })
-  const baseline = await pool.snapshotMessages("a@b.com")
-  assert.ok(baseline.has(messageSignature(oldMsg)))
-  const code = await pool.waitForCode("a@b.com", {
+  const baseline = await pool.snapshotMessages("a@euploading.com", { source: "mail.tm", handle: { password: "p" } })
+  assert.ok(baseline.has(messageSignature({ from: "auth@qying.site", subject: "登录验证码", body: "验证码 111111", code: "111111" })))
+  const code = await pool.waitForCode("a@euploading.com", {
+    source: "mail.tm",
+    handle: { password: "p" },
     timeoutMs: 2000,
     intervalMs: 10,
     ignoreSignatures: baseline,

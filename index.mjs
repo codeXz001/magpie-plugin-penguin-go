@@ -44,6 +44,10 @@ function mailSourceOf(auth) {
   return String(auth?.metadata?.mailSource ?? "").trim()
 }
 
+function mailHandleOf(auth) {
+  const h = auth?.metadata?.mailHandle
+  return h && typeof h === "object" ? h : null
+}
 function buildRefreshToken({ email = "", mailSource = "", hasAuthCookie = false } = {}) {
   return JSON.stringify({ email, mailSource, hasAuthCookie })
 }
@@ -83,6 +87,7 @@ export const PenguinGoPlugin = async (input = {}, options = {}) => {
       const authCookie = authCookieOf(auth)
       const registeredEmail = registeredEmailOf(auth)
       const mailSource = mailSourceOf(auth)
+      const mailHandle = mailHandleOf(auth)
       let nextCookie = ""
       let nextAuthCookie = authCookie
       let nextExpires = 0
@@ -102,6 +107,7 @@ export const PenguinGoPlugin = async (input = {}, options = {}) => {
           inviteCode: options.inviteCode ?? DEFAULT_INVITE_CODE,
           existingEmail: registeredEmail,
           existingMailSource: mailSource,
+          existingMailHandle: mailHandle,
           preferredSources: options.mailSources ?? ["mail.tm", "shiroteam"],
           signal,
         })
@@ -546,13 +552,13 @@ export const PenguinGoPlugin = async (input = {}, options = {}) => {
           type: "oauth",
           localOnly: true,
           browserMode: "none",
-          label: "Penguin Go 邮箱池一键建号登录（自动领 5 元额度）",
+          label: "Penguin Go 临时邮箱一键建号登录（自动领 5 元额度）",
           async authorize(_values, { signal } = {}) {
             return {
               url: "",
               method: "auto",
               opened: true,
-              instructions: "正在通过本机邮箱池自动创建账号、收取验证码并领取 5 元通用余额，请稍候…",
+              instructions: "正在自动创建临时邮箱、收取验证码并领取 5 元通用余额，请稍候…",
               async callback(_code, { signal: callbackSignal } = {}) {
                 const activeSignal = callbackSignal ?? signal
                 try {
@@ -571,6 +577,7 @@ export const PenguinGoPlugin = async (input = {}, options = {}) => {
                     extraMetadata: {
                       registeredEmail: result.email,
                       mailSource: result.mailSource,
+                      ...(result.mailHandle ? { mailHandle: result.mailHandle } : {}),
                       ...(result.inviteCode ? { inviteCode: result.inviteCode } : {}),
                     },
                   })
